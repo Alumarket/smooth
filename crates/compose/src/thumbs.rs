@@ -51,6 +51,8 @@ impl Tree {
 pub struct Thumbs {
     win: HWND,
     tree: Option<Tree>,
+    /// Opt-in to the original rounded, externally scaled thumbnails for comparison.
+    rounded: bool,
     shown: Vec<Pic>,
     /// The last list applied on the current tree, including windows DWM refused to register.
     wanted: Vec<(isize, Rect)>,
@@ -93,7 +95,10 @@ fn settled(tree_valid: bool, wanted: &[(isize, Rect)], list: &[(isize, Rect)]) -
 
 impl Thumbs {
     pub fn new(win: isize) -> Thumbs {
-        Thumbs { win: HWND(win as _), tree: None, shown: vec![], wanted: vec![] }
+        // Native DWM thumbnails are scaled straight to their final pixel rectangle.
+        // The old shared-visual path additionally applies a DirectComposition scale.
+        let rounded = std::env::var_os("SMOOTH_THUMBNAILS_ROUNDED").is_some_and(|v| v == "1");
+        Thumbs { win: HWND(win as _), tree: None, rounded, shown: vec![], wanted: vec![] }
     }
     /// Whether the composition device, if created, is still valid.
     pub fn healthy(&self) -> bool {
@@ -125,7 +130,7 @@ impl Thumbs {
         if self.wanted == list {
             return;
         }
-        self.apply(list, radius, true);
+        self.apply(list, radius, self.rounded);
         let mut rebuilt = false;
         loop {
             let ok = self.tree.as_ref().is_none_or(|t| unsafe { t.dev.Commit() }.is_ok());
@@ -149,9 +154,9 @@ impl Thumbs {
     fn apply(&mut self, list: &[(isize, Rect)], radius: f32, rounded: bool) {
         let mut old = std::mem::take(&mut self.shown);
         for (source, at) in list {
-            // Starting over makes it blink, so one that has only moved is moved. Rounding to whole
-            // pixels may have changed its size by one.
-            let same = |p: &Pic| p.source == *source && (p.at.w - at.w).abs() < 1.5 && (p.at.h - at.h).abs() < 1.5;
+            // Reuse only when the dimensions are unchanged. Otherwise refit to the
+            // exact new physical pixel rectangle instead of stretching an old result.
+            let same = |p: &Pic| p.source == *source && p.at.w == at.w && p.at.h == at.h;
             let pic = match old.iter().position(same) {
                 Some(i) => Some(old.remove(i).moved(*at)),
                 None => self.add(*source, *at, radius, rounded),
@@ -203,8 +208,7 @@ impl Thumbs {
             }
             let (w, h) = (size.cx as f32, size.cy as f32);
             let k = (at.w / w).min(at.h / h).min(1.0);
-            let q = at.center((w * k).round(), (h * k).round());
-            let q = rect(q.x.round(), q.y.round(), q.w, q.h);
+            let q = pixel_center(at, (w * k).round().max(1.0), (h * k).round().max(1.0));
             let whole = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
             if rounded {
                 if let (Some(f), Some(t)) = (shared(), self.tree()) {
@@ -229,30 +233,39 @@ impl Thumbs {
                 }
             }
             let p = Pic { source: src, at, fills: q, k, id: plain, page: None };
-            p.put();
+            if p.put().is_err() {
+                let _ = DwmUnregisterThumbnail(plain);
+                return None;
+            }
             Some(p)
         }
     }
 }
 
+/// Keep the destination on whole physical pixels, including when a tile moves.
+fn pixel_center(at: Rect, w: f32, h: f32) -> Rect {
+    let q = at.center(w, h);
+    rect(q.x.round(), q.y.round(), w, h)
+}
+
 impl Pic {
     fn moved(mut self, at: Rect) -> Pic {
-        self.fills = self.fills.offset(at.x - self.at.x, at.y - self.at.y);
+        self.fills = pixel_center(at, self.fills.w, self.fills.h);
         self.at = at;
-        self.put();
+        let _ = self.put();
         self
     }
-    fn put(&self) {
+    fn put(&self) -> Result<()> {
         let q = self.fills;
         unsafe {
-            let _ = match &self.page {
+            match &self.page {
                 Some(v) => v.SetTransform2(&Matrix3x2 { M11: self.k, M12: 0.0, M21: 0.0, M22: self.k, M31: q.x, M32: q.y }),
                 None => {
                     let to = RECT { left: q.x as i32, top: q.y as i32, right: q.right() as i32, bottom: q.bottom() as i32 };
                     let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION, rcDestination: to, fVisible: true.into(), ..Default::default() };
                     DwmUpdateThumbnailProperties(self.id, &p)
                 }
-            };
+            }
         }
     }
 }
@@ -292,6 +305,14 @@ impl Drop for Thumbs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_positions_are_aligned_to_physical_pixels() {
+        let q = pixel_center(rect(10.4, 20.6, 301.0, 151.0), 240.0, 120.0);
+        assert_eq!(q, rect(41.0, 36.0, 240.0, 120.0));
+        let moved = pixel_center(rect(11.2, 22.3, 301.0, 151.0), q.w, q.h);
+        assert_eq!(moved, rect(42.0, 38.0, 240.0, 120.0));
+    }
 
     #[test]
     fn commit_failure_rebuilds_once_then_falls_back_to_plain() {
