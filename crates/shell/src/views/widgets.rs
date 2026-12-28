@@ -283,10 +283,12 @@ fn plans_height(st: &State) -> f32 {
 fn limits(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
+    let refresh = rect(a.right() - 58.0, a.y - 3.0, 30.0, 30.0);
     let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
     let w = ui.p.measure(tr("AI limits"), 15.0, 600) + 9.0;
-    ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 30.0, 24.0), 12.5, 400, ui.c.faint);
+    ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 62.0, 24.0), 12.5, 400, ui.c.faint);
     title(ui, &mut a, tr("AI limits"), "");
+    ui.icon_button(refresh, g::REFRESH, tr("Refresh"), Act::RefreshLimits);
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     a.cut_top(4.0);
     if plans(st).next().is_none() {
@@ -311,10 +313,12 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         None => letter(ui.p, &c, &p.maker, icon),
     }
     h.cut_left(9.0);
-    if now - p.seen > 1800 {
-        let old = tr("Last seen {} ago").replace("{}", &span(now - p.seen));
-        let w = ui.p.measure(&old, 11.5, 400) + 4.0;
-        ui.right(&old, h.cut_right(w), 11.5, 400, c.faint);
+    if p.id == "codex" || now - p.seen > 1800 {
+        let stale = codex_not_synced(st, p);
+        let key = if p.id != "codex" { "Last seen {} ago" } else if stale { "Not synced · {} ago" } else { "Live · {} ago" };
+        let old = tr(key).replace("{}", &span((now - p.seen).max(0)));
+        let w = (ui.p.measure(&old, 11.5, 400) + 4.0).min((h.w - 75.0).max(0.0));
+        ui.right(&old, h.cut_right(w), 11.5, 400, if stale { c.warn } else { c.faint });
     }
     let w = ui.p.measure(&p.name, 14.0, 600).min(h.w) + 7.0;
     ui.text(&p.name, h.cut_left(w), 14.0, 600, c.text);
@@ -323,7 +327,7 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     }
     for w in &p.windows {
         let mut l = q.cut_top(LIMIT);
-        let w = w.current(now);
+        let w = if p.id == "codex" { w.clone() } else { w.current(now) };
         let v = w.used / 100.0;
         let shown = st.cfg.ai.shown(v);
         let mut t = l.cut_top(20.0);
@@ -332,6 +336,7 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         let when = match left {
             _ if w.resets_at == 0 => String::new(),
             1.. => tr("resets in {}").replace("{}", &span(left)),
+            _ if p.id == "codex" => tr("Awaiting refresh").into(),
             _ => tr("just reset").into(),
         };
         let long = ui.p.measure(&when, 12.0, 400) + 6.0;

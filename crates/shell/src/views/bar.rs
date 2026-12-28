@@ -97,7 +97,10 @@ fn detail(st: &State, i: Island) -> String {
         }),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
-            let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
+            let all: Vec<_> = on_bar(st).map(|(p, w)| {
+                let status = if codex_not_synced(st, p) { format!(" ({})", tr("Not synced")) } else { String::new() };
+                format!("{} {}{}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)), status)
+            }).collect();
             let what = if st.cfg.ai.count == Count::Left && !all.is_empty() { format!("{} ", tr("Left:")) } else { String::new() };
             what + &all.join(", ")
         }
@@ -142,6 +145,11 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
+}
+
+/// A stale or fallback Codex reading must remain distinguishable from a live one.
+pub fn codex_not_synced(st: &State, p: &smooth_core::usage::Plan) -> bool {
+    p.id == "codex" && (!st.found.codex_live || utc(st).saturating_sub(p.seen) > 120)
 }
 
 /// The AI accounts on the bar, each with the limit that stands for it.
@@ -379,9 +387,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 // One small thing, quiet until a limit is nearly used up. The rest is a click away.
                 f.x = (f.h - 24.0) / 2.0;
                 f.add(24.0, |ui, r| {
-                    for (i, (_, w)) in on_bar(st).take(3).enumerate() {
+                    for (i, (p, w)) in on_bar(st).take(3).enumerate() {
                         let v = w.used / 100.0;
-                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
+                        let color = if codex_not_synced(st, p) { c.warn } else if v > 0.8 { load_color(&c, v) } else { c.dim };
+                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), color, load_track(&c, v));
                     }
                 });
                 f.x += (f.h - 24.0) / 2.0;
@@ -392,13 +401,14 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 let shown = cfg.shown(v);
                 f.gap(if any { 12.0 } else { 0.0 });
                 any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
+                let color = if codex_not_synced(st, p) { c.warn } else { load_color(&c, v) };
+                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, color, load_track(&c, v)));
                 f.gap(7.0);
                 if cfg.detail == Detail::Names {
                     f.text(&p.name, 12.5, 400, c.dim);
                     f.gap(5.0);
                 }
-                f.sized(&percent(shown), "88%", 13.0, 600, c.text);
+                f.sized(&percent(shown), "88%", 13.0, 600, if codex_not_synced(st, p) { c.warn } else { c.text });
             }
             if !any {
                 f.icon(g::BOLT, 14.0, c.dim);

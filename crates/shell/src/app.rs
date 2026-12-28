@@ -547,7 +547,7 @@ impl App {
         match t {
             Tick::Minute => {
                 self.st.now = util::local_now();
-                self.dirty |= topic::CLOCK | topic::AGENDA;
+                self.dirty |= topic::CLOCK | topic::AGENDA | topic::LIMITS;
                 self.power();
                 self.screen_time();
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
@@ -674,7 +674,7 @@ impl App {
             }
             Tick::Limits => {
                 jobs::limits(&self.link, &self.st.cfg.ai);
-                self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
+                self.after(Tick::Limits, if self.st.cfg.ai.codex || self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
             }
             Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
                 let now = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::stamp(&r));
@@ -1967,7 +1967,7 @@ impl App {
         let mut news = vec![];
         for (p, seat) in self.st.accounts.iter().zip(seats) {
             for w in &p.windows {
-                let is = w.current(now);
+                let is = if p.id == "codex" { w.clone() } else { w.current(now) };
                 let was = self.used_up.insert((p.id.clone(), w.label.clone(), w.length), is.used);
                 if let Some(t) = was.and_then(|was| usage::turn(was, is.used)).filter(|_| seat != Seat::Hidden) {
                     news.push((p.name.clone(), t, is));

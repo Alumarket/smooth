@@ -206,6 +206,7 @@ pub enum Act {
     Session(Session),
     Wifi(bool),
     RefreshWifi,
+    RefreshLimits,
     Bluetooth(bool),
     Connect(String, bool),
     Disconnect,
