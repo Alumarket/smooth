@@ -23,7 +23,7 @@ use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
 use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -442,6 +442,9 @@ impl App {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         }
+        // Scrolling paints new strips directly without setting a dirty topic. Dispatch
+        // their picture requests even if there was no full repaint in this turn.
+        self.queue_icons();
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
 
@@ -460,7 +463,6 @@ impl App {
                 let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
             }
         }
-        let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.take_off();
         if std::mem::take(&mut self.reveal) {
             if let Some((n, slot)) = self.front() {
@@ -470,19 +472,23 @@ impl App {
                 });
             }
         }
-        if !wanted.is_empty() {
-            self.thin_out();
-        }
-        for k in wanted {
-            // Remember that it is on its way, or it would be asked for with every repaint.
-            if self.st.icons.borrow_mut().insert(k.clone(), None).is_none() {
-                let window = self.st.tasks.iter().find(|t| t.id == k).and_then(|t| t.windows.first().copied());
-                self.to.loader.load(k, window);
-            }
-        }
         self.check_focus();
         self.demand();
         crate::uia::publish(self);
+    }
+
+    /// Send pictures discovered by any painting path (including scrolling or revealing a
+    /// selection) to the existing background loader before the event loop goes back to sleep.
+    fn queue_icons(&mut self) {
+        if self.st.wanted.borrow().is_empty() {
+            return;
+        }
+        self.thin_out();
+        let wanted = claim_icon_requests(&mut self.st.wanted.borrow_mut(), &mut self.st.icons.borrow_mut());
+        for k in wanted {
+            let window = self.st.tasks.iter().find(|t| t.id == k).and_then(|t| t.windows.first().copied());
+            self.to.loader.load(k, window);
+        }
     }
 
     /// Start and stop whatever costs something, depending on what is on show.
@@ -2257,6 +2263,18 @@ pub fn start(run: Run) -> Result<()> {
     Ok(())
 }
 
+/// Mark newly requested pictures in flight without overwriting ready or already pending ones.
+fn claim_icon_requests<T>(wanted: &mut HashSet<String>, icons: &mut HashMap<String, Option<T>>) -> Vec<String> {
+    wanted.drain().filter(|key| {
+        if let std::collections::hash_map::Entry::Vacant(e) = icons.entry(key.clone()) {
+            e.insert(None);
+            true
+        } else {
+            false
+        }
+    }).collect()
+}
+
 fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BANDS]) -> Option<[f32; os::audio::BANDS]> {
     (listening && playing).then_some(incoming)
 }
@@ -2264,6 +2282,24 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_requests_from_scrolling_are_claimed_once_and_preserve_ready_icons() {
+        let mut icons = HashMap::from([("ready".to_string(), Some(42)), ("pending".to_string(), None)]);
+        let mut wanted = HashSet::from(["ready".to_string(), "pending".to_string(), "new row".to_string()]);
+        assert_eq!(claim_icon_requests(&mut wanted, &mut icons), vec!["new row".to_string()]);
+        assert!(wanted.is_empty());
+        assert_eq!(icons.get("ready"), Some(&Some(42)));
+        assert_eq!(icons.get("pending"), Some(&None));
+        assert_eq!(icons.get("new row"), Some(&None));
+        // Another scroll before its worker finishes must not enqueue it a second time.
+        wanted.insert("new row".to_string());
+        assert!(claim_icon_requests(&mut wanted, &mut icons).is_empty());
+        icons.insert("new row".to_string(), Some(17));
+        wanted.insert("new row".to_string());
+        assert!(claim_icon_requests(&mut wanted, &mut icons).is_empty());
+        assert_eq!(icons.get("new row"), Some(&Some(17)));
+    }
 
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {
